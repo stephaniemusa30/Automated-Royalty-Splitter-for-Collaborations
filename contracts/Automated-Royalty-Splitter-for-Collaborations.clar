@@ -230,3 +230,79 @@
     )
   )
 )
+
+
+(define-constant ERR_FUNDS_LOCKED (err u108))
+(define-constant ERR_INVALID_UNLOCK_HEIGHT (err u109))
+
+(define-map vesting-schedule
+  principal
+  {
+    unlock-height: uint,
+    locked-amount: uint,
+    total-vested: uint
+  }
+)
+
+(define-read-only (get-vesting-info (collaborator principal))
+  (map-get? vesting-schedule collaborator)
+)
+
+(define-read-only (is-vesting-unlocked (collaborator principal))
+  (match (map-get? vesting-schedule collaborator)
+    schedule
+    (>= stacks-block-height (get unlock-height schedule))
+    true
+  )
+)
+
+(define-read-only (get-withdrawable-amount (collaborator principal))
+  (match (map-get? collaborators collaborator)
+    collab-data
+    (match (map-get? vesting-schedule collaborator)
+      vest-data
+      (if (>= stacks-block-height (get unlock-height vest-data))
+        (get total-earned collab-data)
+        u0
+      )
+      (get total-earned collab-data)
+    )
+    u0
+  )
+)
+
+(define-public (set-vesting-schedule (collaborator principal) (unlock-height uint))
+  (begin
+    (asserts! (is-contract-owner) ERR_UNAUTHORIZED)
+    (asserts! (is-some (map-get? collaborators collaborator)) ERR_NOT_FOUND)
+    (asserts! (> unlock-height stacks-block-height) ERR_INVALID_UNLOCK_HEIGHT)
+    
+    (match (map-get? collaborators collaborator)
+      collab-data
+      (begin
+        (map-set vesting-schedule collaborator {
+          unlock-height: unlock-height,
+          locked-amount: (get total-earned collab-data),
+          total-vested: u0
+        })
+        (ok true)
+      )
+      ERR_NOT_FOUND
+    )
+  )
+)
+
+(define-public (withdraw-vested-earnings)
+  (match (map-get? collaborators tx-sender)
+    collab-data
+    (let ((withdrawable (get-withdrawable-amount tx-sender)))
+      (asserts! (> withdrawable u0) ERR_INSUFFICIENT_BALANCE)
+      (asserts! (is-vesting-unlocked tx-sender) ERR_FUNDS_LOCKED)
+      
+      (try! (as-contract (stx-transfer? withdrawable tx-sender tx-sender)))
+      (map-set collaborators tx-sender (merge collab-data { total-earned: u0 }))
+      (ok withdrawable)
+    )
+    ERR_NOT_FOUND
+  )
+)
