@@ -8,6 +8,13 @@
 (define-constant ERR_INVALID_AMOUNT (err u106))
 (define-constant ERR_TOTAL_PERCENTAGE_EXCEEDED (err u107))
 
+(define-constant ERR_PROPOSAL_NOT_FOUND (err u110))
+(define-constant ERR_ALREADY_VOTED (err u111))
+(define-constant ERR_PROPOSAL_EXECUTED (err u112))
+(define-constant ERR_INSUFFICIENT_VOTES (err u113))
+
+(define-data-var next-proposal-id uint u1)
+
 (define-data-var total-percentage uint u0)
 (define-data-var next-payment-id uint u1)
 (define-data-var contract-balance uint u0)
@@ -304,5 +311,97 @@
       (ok withdrawable)
     )
     ERR_NOT_FOUND
+  )
+)
+
+(define-map spending-proposals
+  uint
+  {
+    proposer: principal,
+    recipient: principal,
+    amount: uint,
+    description: (string-ascii 256),
+    votes-for: uint,
+    votes-against: uint,
+    executed: bool,
+    created-height: uint
+  }
+)
+
+(define-map proposal-votes
+  { proposal-id: uint, voter: principal }
+  bool
+)
+
+(define-read-only (get-proposal (proposal-id uint))
+  (map-get? spending-proposals proposal-id)
+)
+
+(define-read-only (has-voted (proposal-id uint) (voter principal))
+  (is-some (map-get? proposal-votes { proposal-id: proposal-id, voter: voter }))
+)
+
+(define-public (create-spending-proposal (recipient principal) (amount uint) (description (string-ascii 256)))
+  (begin
+    (asserts! (is-some (map-get? collaborators tx-sender)) ERR_UNAUTHORIZED)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    
+    (let ((proposal-id (var-get next-proposal-id)))
+      (map-set spending-proposals proposal-id {
+        proposer: tx-sender,
+        recipient: recipient,
+        amount: amount,
+        description: description,
+        votes-for: u0,
+        votes-against: u0,
+        executed: false,
+        created-height: stacks-block-height
+      })
+      (var-set next-proposal-id (+ proposal-id u1))
+      (ok proposal-id)
+    )
+  )
+)
+
+(define-public (vote-on-proposal (proposal-id uint) (vote-for bool))
+  (match (map-get? collaborators tx-sender)
+    collab-data
+    (match (map-get? spending-proposals proposal-id)
+      proposal
+      (begin
+        (asserts! (get is-active collab-data) ERR_UNAUTHORIZED)
+        (asserts! (not (has-voted proposal-id tx-sender)) ERR_ALREADY_VOTED)
+        (asserts! (not (get executed proposal)) ERR_PROPOSAL_EXECUTED)
+        
+        (let ((vote-weight (get percentage collab-data)))
+          (map-set spending-proposals proposal-id
+            (if vote-for
+              (merge proposal { votes-for: (+ (get votes-for proposal) vote-weight) })
+              (merge proposal { votes-against: (+ (get votes-against proposal) vote-weight) })
+            )
+          )
+          (map-set proposal-votes { proposal-id: proposal-id, voter: tx-sender } true)
+          (ok true)
+        )
+      )
+      ERR_PROPOSAL_NOT_FOUND
+    )
+    ERR_UNAUTHORIZED
+  )
+)
+
+(define-public (execute-proposal (proposal-id uint))
+  (match (map-get? spending-proposals proposal-id)
+    proposal
+    (let ((quorum-threshold u51))
+      (asserts! (not (get executed proposal)) ERR_PROPOSAL_EXECUTED)
+      (asserts! (>= (get votes-for proposal) quorum-threshold) ERR_INSUFFICIENT_VOTES)
+      (asserts! (<= (get amount proposal) (stx-get-balance (as-contract tx-sender))) ERR_INSUFFICIENT_BALANCE)
+      
+      (try! (as-contract (stx-transfer? (get amount proposal) tx-sender (get recipient proposal))))
+      (map-set spending-proposals proposal-id (merge proposal { executed: true }))
+      (ok (get amount proposal))
+    )
+    ERR_PROPOSAL_NOT_FOUND
   )
 )
